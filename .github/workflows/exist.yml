@@ -1,0 +1,133 @@
+# This workflow builds a xar archive, deploys it into exist and runs a smoke test.
+
+name: exist-db CI
+
+on: [push, pull_request]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+       fail-fast: false
+       matrix:
+         exist-version: [latest]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Build with Maven
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+
+      # Extract exist-core JAR from Docker image for compilation,
+      # since the published 7.0.0-SNAPSHOT in the Maven repo is stale.
+      - name: Pull eXist-db image
+        run: docker pull existdb/existdb:${{ matrix.exist-version }}
+
+      - name: Install exist-core from Docker image into local Maven repo
+        run: |
+          id=$(docker create existdb/existdb:${{ matrix.exist-version }})
+          docker cp "$id:/exist/lib/exist.uber.jar" /tmp/exist.uber.jar
+          docker rm "$id"
+          mvn install:install-file -Dfile=/tmp/exist.uber.jar \
+            -DgroupId=org.exist-db -DartifactId=exist-core \
+            -Dversion=7.0.0-SNAPSHOT -Dpackaging=jar -q
+
+      - name: Build with Maven
+        run: mvn clean package -DskipTests -q
+
+      # Deploy XAR in Container
+      - name: Start eXist-db container
+        run: |
+          docker run -dit -p 8080:8080 \
+          -v ${{ github.workspace }}/target:/exist/autodeploy \
+          --name exist --rm --health-interval=1s --health-start-period=1s \
+          existdb/existdb:${{ matrix.exist-version }}
+
+      - name: Wait for eXist-db to start and deploy packages
+        timeout-minutes: 5
+        run: |
+          while ! docker logs exist | grep -q "Server has started"; \
+          do sleep 6s; \
+          done
+          sleep 5
+
+      # Smoke test: verify module loads and basic functions work
+      - name: Test exfile:exists
+        run: |
+          result=$(curl -sf -u admin: -H "Content-Type: application/xml" --data '
+          <query xmlns="http://exist.sourceforge.net/NS/exist">
+            <text><![CDATA[
+              import module namespace exfile = "http://expath.org/ns/file";
+              exfile:exists("/tmp")
+            ]]></text>
+          </query>' "http://localhost:8080/exist/rest/db")
+          echo "$result"
+          echo "$result" | grep -q "true" || (echo "FAIL: expected true" && exit 1)
+
+      - name: Test exfile:temp-dir
+        run: |
+          result=$(curl -sf -u admin: -H "Content-Type: application/xml" --data '
+          <query xmlns="http://exist.sourceforge.net/NS/exist">
+            <text><![CDATA[
+              import module namespace exfile = "http://expath.org/ns/file";
+              ends-with(exfile:temp-dir(), "/")
+            ]]></text>
+          </query>' "http://localhost:8080/exist/rest/db")
+          echo "$result"
+          echo "$result" | grep -q "true" || (echo "FAIL: expected true" && exit 1)
+
+      - name: Test exfile:write-text and exfile:read-text roundtrip
+        run: |
+          result=$(curl -sf -u admin: -H "Content-Type: application/xml" --data '
+          <query xmlns="http://exist.sourceforge.net/NS/exist">
+            <text><![CDATA[
+              import module namespace exfile = "http://expath.org/ns/file";
+              let $path := exfile:temp-dir() || "exist-file-ci-test.txt"
+              let $_ := exfile:write-text($path, "Hello from CI!")
+              let $result := exfile:read-text($path)
+              let $_ := exfile:delete($path)
+              return $result
+            ]]></text>
+          </query>' "http://localhost:8080/exist/rest/db")
+          echo "$result"
+          echo "$result" | grep -q "Hello from CI!" || (echo "FAIL: expected Hello from CI!" && exit 1)
+
+      - name: Test exfile:create-dir and exfile:list
+        run: |
+          result=$(curl -sf -u admin: -H "Content-Type: application/xml" --data '
+          <query xmlns="http://exist.sourceforge.net/NS/exist">
+            <text><![CDATA[
+              import module namespace exfile = "http://expath.org/ns/file";
+              let $dir := exfile:temp-dir() || "exist-file-ci-dir/"
+              let $_ := exfile:create-dir($dir)
+              let $_ := exfile:write-text($dir || "a.txt", "a")
+              let $_ := exfile:write-text($dir || "b.txt", "b")
+              let $count := count(exfile:list($dir))
+              let $_ := exfile:delete($dir, true())
+              return $count
+            ]]></text>
+          </query>' "http://localhost:8080/exist/rest/db")
+          echo "$result"
+          echo "$result" | grep -q ">2<" || (echo "FAIL: expected 2" && exit 1)
+
+      - name: Test exfile:read-binary
+        run: |
+          result=$(curl -sf -u admin: -H "Content-Type: application/xml" --data '
+          <query xmlns="http://exist.sourceforge.net/NS/exist">
+            <text><![CDATA[
+              import module namespace exfile = "http://expath.org/ns/file";
+              let $path := exfile:temp-dir() || "exist-file-ci-test.bin"
+              let $data := xs:base64Binary(xs:hexBinary("CAFEBABE"))
+              let $_ := exfile:write-binary($path, $data)
+              let $result := string(xs:hexBinary(exfile:read-binary($path)))
+              let $_ := exfile:delete($path)
+              return $result
+            ]]></text>
+          </query>' "http://localhost:8080/exist/rest/db")
+          echo "$result"
+          echo "$result" | grep -q "CAFEBABE" || (echo "FAIL: expected CAFEBABE" && exit 1)
