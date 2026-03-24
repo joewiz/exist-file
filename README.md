@@ -6,10 +6,17 @@ Standalone XAR package implementing the [EXPath File Module 4.0](https://qt4cg.o
 
 ## Installation
 
-Download the latest `.xar` from [Releases](https://github.com/joewiz/exist-file/releases) and install via the eXist-db Package Manager, or:
+From a GitHub release:
 
 ```bash
-xst package install exist-file-0.9.0-SNAPSHOT.xar
+xst package install https://github.com/joewiz/exist-file/releases/download/v0.9.0-SNAPSHOT/exist-file-0.9.0-SNAPSHOT.xar
+```
+
+From a local build:
+
+```bash
+mvn package -DskipTests
+xst package install target/exist-file-0.9.0-SNAPSHOT.xar
 ```
 
 ## Usage
